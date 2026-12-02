@@ -1,0 +1,28 @@
+# uv / Python 虛擬環境
+.venv/
+
+# Python 快取與建置產物
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 測試、型別檢查工具的快取
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Arduino 編譯產物
+*.hex
+*.elf
+*.bin
+
+# 編輯器設定
+.vscode/
+.idea/
+
+# 作業系統產生的檔案
+Thumbs.db
+Desktop.ini
+.DS_Store
