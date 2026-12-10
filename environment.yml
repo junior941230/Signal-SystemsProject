@@ -7,3 +7,5 @@ dependencies:
   - numpy>=2.5.5
   - pyserial>=3.5
   - scipy>=1.18.1
+  - pyside6        # Qt 圖形介面（pulse_ui.py）
+  - pyqtgraph      # Qt 上的即時繪圖

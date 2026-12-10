@@ -1,0 +1,22 @@
+# uv 用的專案設定：執行 `uv run python pulse_ui.py` 時，uv 會自動把下面的套件裝進 .venv。
+# （用 conda 的話看 environment.yml，兩邊的套件清單要保持一致。）
+# Python 版本由 .python-version 指定（3.13，和 environment.yml 一致）。
+# 一鍵設定：執行 setup_env.bat（或 .\setup_env.ps1）。
+[project]
+name = "lesson10"
+version = "0.1.0"
+description = "Arduino 紅外光脈搏訊號：即時濾波、心率與頻譜"
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "pyserial>=3.5",
+    "scipy>=1.18.1",
+    # Qt 圖形介面（pulse_ui.py）。只裝基本模組（QtCore / QtGui / QtWidgets）；
+    # 完整的 pyside6 會多裝約 460 MB 用不到的 WebEngine、PDF 等模組。
+    "pyside6-essentials",
+    "pyqtgraph",    # Qt 上的即時繪圖
+]
+
+[tool.uv]
+package = false     # 這裡只是一堆腳本，不是要打包發佈的套件
