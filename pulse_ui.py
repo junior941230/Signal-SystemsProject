@@ -11,12 +11,17 @@
   - 心率趨勢：「找波峰」與「頻譜主頻」兩種算法的 BPM 隨時間變化
   - 滑桿即時調整帶通上下限與階數：整段緩衝區會用新濾波器重算，波形和頻譜立刻更新
 
-訊號處理（濾波、手指偵測、找波峰、算心率）全部沿用 pulse_hr.py。
+程式分成四個檔案，這個檔案只管「視窗」：
+  pulse_hr.py        基本訊號處理：讀序列埠、Demo 訊號、帶通濾波、手指偵測、找波峰、算心率
+  pulse_core.py      邏輯：背景讀資料、緩衝區、算心率／頻譜／趨勢（不用 Qt，不開視窗也能跑）
+  sketch_widgets.py  外觀：配色、字型、鉛筆線框、蠟筆塗色、蠟筆線條和各種手繪元件
+  pulse_ui.py        視窗：排版、按鈕和滑桿，把 pulse_core 算好的結果顯示到圖上
 
-用法（先 conda activate lesson10）：
-    python pulse_ui.py            # 開視窗後自己選序列埠或勾 Demo
-    python pulse_ui.py --demo     # 直接開始 Demo
-    python pulse_ui.py COM6       # 直接連 COM6
+用法：
+    uv run python pulse_ui.py            # 開視窗後自己選序列埠或勾 Demo
+    uv run python pulse_ui.py --demo     # 直接開始 Demo
+    uv run python pulse_ui.py COM6       # 直接連 COM6
+（用 conda 的話先 conda activate lesson10，再把指令前面的 uv run 拿掉）
 
 手寫字型：英文和數字用 Windows 內建的 Ink Free。想讓中文也是手寫風，
 把字型檔（.ttf / .otf，例如免費的 jf open 粉圓）放進 fonts/ 資料夾，程式會自動載入。
@@ -24,366 +29,46 @@
 # ---------------------------------------------------------------------------
 # 整體架構：
 #
-#   SourceThread（背景執行緒）── 跑 serial_source / demo_source，把 (t, adc) 放進 queue
-#       ▼
-#   QTimer 每 UPDATE_MS 毫秒呼叫 on_tick（主執行緒）── 取出 queue 裡所有新資料
-#       ▼  FingerDetector → RealtimeBandpass → 環形緩衝區（和 pulse_hr.py 相同）
-#   _refresh ── 找波峰算心率、算頻譜、更新四張圖和左側的心率數字
+#   按「連線」── 建立 SourceReader（pulse_core），在背景執行緒讀資料
+#   QTimer 每 UPDATE_MS 毫秒呼叫 on_tick（主執行緒）：
+#       reader.drain()          取出所有新資料
+#       analyzer.add_samples()  手指偵測、濾波、存進緩衝區
+#       analyzer.analyze()      算心率、頻譜、趨勢，回傳 Snapshot
+#       _show_*()               把 Snapshot 顯示到四張圖和左側的心率數字
 #
-# 讀序列埠會卡住（readline 最多等 0.2 秒，開埠時還要等 Arduino 重開機 2 秒），
-# 所以放在背景執行緒，視窗才不會凍住；而畫圖一定要在主執行緒做。
-#
-# 手繪風格：Qt 沒有現成的「手繪」元件，這裡自己用 QPainter 畫——
-#   - 鉛筆線框：每條邊切成幾段、加一點隨機抖動，起訖點稍微超出角落，再畫兩次
-#   - 蠟筆塗色：一層淡淡的底色，加上一條條粗細、深淺都隨機的斜線
-#   亂數都用固定的 seed，所以每次重畫的筆觸都一樣，不會閃爍。
+# 這個檔案不做訊號計算：要改演算法看 pulse_core.py，要改外觀看 sketch_widgets.py。
+# 畫圖一定要在主執行緒做，所以只有讀資料放在背景執行緒。
 # ---------------------------------------------------------------------------
 import argparse
-import math
-import queue
-import random
 import sys
-from collections import deque
-from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QImage, QPainter, QPainterPath,
-                           QPen, QPixmap)
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel,
-                               QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSlider, QVBoxLayout,
-                               QWidget)
-from scipy.signal import sosfilt, sosfilt_zi
+                               QMainWindow, QMessageBox, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
-from pulse_hr import (BAND, FILTER_ORDER, FS, HR_SEC, MAX_BPM, SETTLE_SEC, FingerDetector,
-                      RealtimeBandpass, demo_source, detect_peaks, heart_rate, serial_source)
+from pulse_core import DEFAULT_WIN_SEC, SPEC_FMAX, TREND_SEC, WIN_CHOICES, PulseAnalyzer, SourceReader
+from pulse_hr import BAND, FILTER_ORDER, FS, demo_source, serial_source
+from sketch_widgets import (CORAL, GRASS, GRASS_DARK, GRAY, INK, MUSTARD, MUSTARD_DARK, PURPLE, SKY, TAN, WATER,
+                            CrayonCurve, HatchRegion, PaperBackground, PulseIcon, SketchButton, SketchPanel,
+                            StatusChip, TitleBanner, apply_style, hand_font, make_plot)
 
 # ===== 參數設定 =====
 UPDATE_MS = 40          # 畫面更新間隔（毫秒），25 張/秒；只影響順不順，不影響捲動速度
 PX_PER_SEGMENT = 4      # 波形減少點數時，每段（留最低、最高兩點）約占幾個像素寬
-WIN_CHOICES = (5, 10, 20, 30)   # 波形圖「每畫面幾秒」的選項；秒數越多，波形捲得越慢
-DEFAULT_WIN_SEC = 10            # 預設每畫面 10 秒
-SPEC_SEC = 10.0         # 頻譜用最近幾秒的資料（越長頻率解析度越好，但反應越慢）
-MIN_SPEC_SEC = 4.0      # 有效資料少於這麼多秒就先不畫頻譜
-SPEC_UPDATE_SEC = 0.25  # 頻譜每隔幾秒重算一次：用的是 10 秒的資料，變化很慢，不必每格都重畫
-NFFT = 8192             # FFT 點數（補零）：100 Hz / 8192 ≈ 0.012 Hz，約 0.7 BPM 一格
-SPEC_XMAX = 8.0         # 頻譜圖顯示 0 到幾 Hz
-TREND_SEC = 120.0       # 心率趨勢圖顯示最近幾秒
-TREND_STEP = 0.5        # 心率趨勢每隔幾秒記一點
-# 緩衝區比頻譜視窗多留 5 秒：調整濾波器重算時，開頭的暫態會落在分析範圍之外。
-BUF_LEN = int(FS * (max(max(WIN_CHOICES), HR_SEC, SPEC_SEC) + 5.0))
+MIN_BAND_GAP = 0.5      # 帶通上下限至少差幾 Hz
 
-# ===== 配色：奶油色畫紙、深褐墨線、蠟筆色 =====
-PAPER = "#FAF5E9"         # 視窗底色（畫紙）
-PANEL = "#FFFDF6"         # 面板與圖表底色
-INK = "#2F2A25"           # 線條、文字
-MUTED = "#8A7E70"         # 次要文字
-SKY = "#9CC3E6"           # 天空藍
-WATER = "#4F8BC9"         # 湖水藍：原始訊號
-GRASS = "#8CC56A"         # 草地綠
-GRASS_DARK = "#4F9A3C"
-PURPLE = "#8E6CC0"        # 紫旗：濾波後訊號、找波峰的心率
-MUSTARD = "#F2BD38"       # 黃旗：波峰點、頻譜
-MUSTARD_DARK = "#C98F0E"
-TAN = "#E6CFA6"           # 城堡的米色
-CORAL = "#E8695D"         # 愛心、斷線鈕、紅外光 LED
-SKIN = "#F5C6A5"          # 手指膚色
-FINGER_BROWN = "#B07850"  # 手指線條（照草圖的咖啡色）
-SENSOR_RED = "#E23B30"    # 感測器紅圈
-GRAY = "#CFC7BA"
-
-# 英文手寫字型依序找第一個裝了的；中文則用 fonts/ 裡的字型，沒有就退回正黑體。
-LATIN_HAND_FONTS = ["Ink Free", "Segoe Print", "Comic Sans MS"]
-CJK_FALLBACK_FONTS = ["Microsoft JhengHei UI", "Microsoft JhengHei", "PingFang TC", "Noto Sans CJK TC"]
-FONT_FAMILIES = []        # init_fonts() 填入；QFont 會依序找有該字的字型
-FONT_CSS = ""             # 同一份清單的 CSS 寫法，給 pyqtgraph 的軸標籤用
+# 量測狀態（Snapshot.status）→ 左側狀態標籤的文字和顏色
+STATUS_STYLE = {
+    "no_finger": ("沒有手指，請放上感測器", CORAL),
+    "settling": ("訊號穩定中…", MUSTARD),
+    "measuring": ("量測中…", SKY),
+    "ok": ("量測中 ♥", GRASS),
+}
 
 
-# ===== 字型 =====
-def init_fonts():
-    """載入 fonts/ 資料夾裡的字型，決定手寫字型的優先順序（要在 QApplication 建立之後呼叫）。"""
-    global FONT_CSS
-    extra = []
-    font_dir = Path(__file__).with_name("fonts")
-    if font_dir.is_dir():
-        for path in sorted(font_dir.glob("*.[ot]tf")):
-            font_id = QFontDatabase.addApplicationFont(str(path))
-            if font_id >= 0:
-                extra += QFontDatabase.applicationFontFamilies(font_id)
-    installed = set(QFontDatabase.families())
-    latin = [f for f in LATIN_HAND_FONTS if f in installed][:1]
-    # 英文手寫字型放最前面：它沒有中文字，中文會自動往後找 fonts/ 的字型或正黑體。
-    FONT_FAMILIES[:] = latin + extra + [f for f in CJK_FALLBACK_FONTS if f in installed]
-    FONT_CSS = ", ".join(f"'{f}'" for f in FONT_FAMILIES)
-
-
-def hand_font(size, bold=False):
-    font = QFont()
-    font.setFamilies(FONT_FAMILIES)
-    font.setPointSizeF(size)
-    font.setBold(bold)
-    return font
-
-
-# ===== 手繪筆觸 =====
-def qcolor(color, alpha=None):
-    c = QColor(color)
-    if alpha is not None:
-        c.setAlpha(alpha)
-    return c
-
-
-def _pencil_stroke(path, ax, ay, bx, by, rng, wobble=1.2, overshoot=3.0):
-    """在 path 裡加一筆從 (ax, ay) 到 (bx, by) 的抖動鉛筆線。"""
-    dx, dy = bx - ax, by - ay
-    length = math.hypot(dx, dy) or 1.0
-    ux, uy = dx / length, dy / length          # 沿線方向的單位向量
-    nx, ny = -uy, ux                           # 垂直方向：抖動往這個方向偏
-    # 手畫的線通常會稍微超出端點，整條線也會微微彎曲（bow）
-    o1, o2 = rng.uniform(0, overshoot), rng.uniform(0, overshoot)
-    path.moveTo(ax - ux * o1 + nx * rng.uniform(-wobble, wobble),
-                ay - uy * o1 + ny * rng.uniform(-wobble, wobble))
-    bow = rng.uniform(-1.5, 1.5) * wobble
-    steps = max(2, int(length / 28))
-    for i in range(1, steps):
-        f = i / steps
-        off = bow * math.sin(math.pi * f) + rng.uniform(-0.4, 0.4) * wobble
-        path.lineTo(ax + dx * f + nx * off, ay + dy * f + ny * off)
-    path.lineTo(bx + ux * o2 + nx * rng.uniform(-wobble, wobble),
-                by + uy * o2 + ny * rng.uniform(-wobble, wobble))
-
-
-def sketch_rect_path(rect, seed, wobble=1.2, overshoot=3.0):
-    """四條各自獨立的抖動線組成的方框。"""
-    rng = random.Random(seed)
-    path = QPainterPath()
-    l, t, r, b = rect.left(), rect.top(), rect.right(), rect.bottom()
-    for ax, ay, bx, by in ((l, t, r, t), (r, t, r, b), (r, b, l, b), (l, b, l, t)):
-        _pencil_stroke(path, ax, ay, bx, by, rng, wobble, overshoot)
-    return path
-
-
-def sketch_line_path(a, b, seed, wobble=1.0):
-    path = QPainterPath()
-    _pencil_stroke(path, a.x(), a.y(), b.x(), b.y(), random.Random(seed), wobble, overshoot=2.0)
-    return path
-
-
-def draw_pencil(painter, make_path, seed, color=INK, width=2.0):
-    """同一個形狀用不同亂數畫兩次（一粗一細），就有鉛筆描了兩遍的感覺。"""
-    for k, (w, alpha) in enumerate(((width, 235), (width * 0.55, 120))):
-        pen = QPen(qcolor(color, alpha), w)
-        pen.setCapStyle(Qt.RoundCap)
-        pen.setJoinStyle(Qt.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.NoBrush)
-        painter.drawPath(make_path(seed + 101 * k))
-
-
-def crayon_fill(painter, rect, color, seed, wash=0.5, spacing=4.5, clip=None, stroke_alpha=(70, 170)):
-    """蠟筆塗色：一層淡底色 + 一條條隨機深淺（stroke_alpha 範圍）、粗細的斜線。"""
-    rng = random.Random(seed)
-    painter.save()
-    if clip is None:
-        clip = QPainterPath()
-        clip.addRoundedRect(rect, 6, 6)
-    painter.setClipPath(clip)
-    painter.fillRect(rect, qcolor(color, int(255 * wash)))
-    pen = QPen()
-    pen.setCapStyle(Qt.RoundCap)
-    slant = rect.height() * 0.6                # 斜線往右上偏移的量（約 60 度）
-    x = rect.left() - slant
-    while x < rect.right() + 2:
-        pen.setColor(qcolor(color, rng.randint(*stroke_alpha)))
-        pen.setWidthF(rng.uniform(1.2, 2.6))
-        painter.setPen(pen)
-        jitter = rng.uniform(-1.5, 1.5)
-        painter.drawLine(QPointF(x + jitter, rect.bottom() + 2),
-                         QPointF(x + slant + jitter + rng.uniform(-2, 2), rect.top() - 2))
-        x += spacing * rng.uniform(0.7, 1.4)
-    painter.restore()
-
-
-def heart_path(size):
-    """以 (0, 0) 為中心的愛心形狀。"""
-    s = size
-    path = QPainterPath()
-    path.moveTo(0, s * 0.85)
-    path.cubicTo(-s * 1.5, -s * 0.1, -s * 0.85, -s * 1.25, 0, -s * 0.45)
-    path.cubicTo(s * 0.85, -s * 1.25, s * 1.5, -s * 0.1, 0, s * 0.85)
-    return path
-
-
-def smooth_path(points, closed=False):
-    """畫一條平滑通過所有點的曲線（Catmull-Rom 曲線，換算成三次貝茲曲線）。"""
-    pts = [QPointF(x, y) for x, y in points]
-    n = len(pts)
-    path = QPainterPath(pts[0])
-    for i in range(n if closed else n - 1):
-        p0 = pts[(i - 1) % n] if (closed or i > 0) else pts[i]
-        p1, p2 = pts[i], pts[(i + 1) % n]
-        p3 = pts[(i + 2) % n] if (closed or i + 2 < n) else p2
-        # 每一段的兩個控制點：沿著前後兩點連線的方向，讓曲線在每個點都平順地轉彎
-        path.cubicTo(p1 + (p2 - p0) / 6, p2 - (p3 - p1) / 6, p2)
-    if closed:
-        path.closeSubpath()
-    return path
-
-
-# 「放手指」圖示的草圖座標（照使用者畫的草圖描下來；原圖約 800×600，畫時再縮小平移）：
-# 手指從右下往左上斜伸，指尖旁邊的紅圈是感測器。
-FINGER_OUTLINE = [(448, 488), (415, 425), (378, 365), (350, 315), (336, 265), (331, 215), (333, 178),
-                  (345, 157), (368, 143), (398, 138), (428, 150), (458, 178), (490, 212), (515, 255),
-                  (535, 305), (555, 360), (572, 410), (585, 442), (598, 460)]
-FINGER_NAIL = [(380, 178), (398, 164), (425, 168), (450, 198), (480, 243), (455, 252), (425, 259),
-               (396, 268), (384, 258), (378, 220)]
-FINGER_CREASES = [((474, 295), (437, 333)), ((502, 325), (458, 377)), ((512, 362), (468, 410)),
-                  ((537, 407), (506, 446))]
-SENSOR_CENTER, SENSOR_RADIUS = (270, 168), 37
-SKETCH_CENTER, SKETCH_SCALE = (415, 300), 0.25     # 草圖的中心點、縮小倍率
-
-
-# ===== 蠟筆紋理 =====
-# 蠟筆線條的質感來自紋理：把顏色塗在一張「有顆粒、有沒塗到的小白點」的小圖上，
-# 再拿這張圖當畫筆的筆刷。紋理用 np.roll 做平滑，所以左右、上下可以無縫拼接。
-_texture_cache = {}
-
-
-def _rgba_pixmap(color, alpha):
-    """單一顏色 + 每個像素各自的透明度（0~1 的 2D 陣列）→ QPixmap。"""
-    c = QColor(color)
-    h, w = alpha.shape
-    arr = np.empty((h, w, 4), np.uint8)
-    arr[..., 0], arr[..., 1], arr[..., 2] = c.blue(), c.green(), c.red()   # ARGB32 在記憶體裡是 B, G, R, A
-    arr[..., 3] = np.clip(alpha * 255, 0, 255).astype(np.uint8)
-    image = QImage(arr.data, w, h, 4 * w, QImage.Format_ARGB32).copy()   # copy：不要共用 numpy 的記憶體
-    return QPixmap.fromImage(image)
-
-
-def crayon_grain(color, strength=1.0, seed=0, size=96):
-    """蠟筆顆粒紋理：沿斜線方向拉長的顆粒，加上零星沒塗到的小白點。"""
-    key = ("grain", color, strength, seed)
-    if key not in _texture_cache:
-        rng = np.random.default_rng(seed)
-        noise = rng.random((size, size))
-        # 沿對角線把雜訊平均，顆粒就會拉成斜斜的紋路，像蠟筆在紙紋上擦過
-        streak = sum(np.roll(noise, (k, k), axis=(0, 1)) for k in range(-3, 4)) / 7.0
-        z = (streak - 0.5) / 0.11                        # 標準化：平均 0、標準差約 1
-        fine = rng.random((size, size))
-        alpha = np.clip(0.78 + 0.22 * z, 0.2, 1.0) * (0.8 + 0.2 * fine)
-        alpha[fine < 0.07] *= 0.3                        # 沒塗到的小白點
-        _texture_cache[key] = _rgba_pixmap(color, alpha * strength)
-    return _texture_cache[key]
-
-
-def crayon_hatch(color, strength=1.0, seed=0, size=48, spacing=6):
-    """蠟筆斜線塗色紋理（往右上的斜線，每條深淺不同），用來填滿面積。"""
-    key = ("hatch", color, strength, seed)
-    if key not in _texture_cache:
-        rng = np.random.default_rng(seed)
-        y, x = np.mgrid[0:size, 0:size]
-        d = (x + y) % spacing                            # 到最近一條斜線的距離
-        line_id = ((x + y) // spacing) % (size // spacing)
-        line_alpha = rng.uniform(0.35, 0.8, size // spacing)[line_id]
-        stroke = np.clip(1.6 - np.abs(d - 1.5), 0.0, 1.0)  # 約 2~3 px 寬、邊緣柔和
-        grain = 0.75 + 0.25 * rng.random((size, size))
-        alpha = (0.18 + stroke * line_alpha) * grain     # 0.18：線和線之間的淡淡底色
-        _texture_cache[key] = _rgba_pixmap(color, alpha * strength)
-    return _texture_cache[key]
-
-
-class CrayonCurve(pg.PlotCurveItem):
-    """蠟筆質感的曲線（可選擇在曲線下方塗上蠟筆斜線）；set_crayon(False) 會改回一般線條。
-
-    pyqtgraph 平常是在「資料座標」裡畫線，再整個縮放到螢幕上；
-    紋理筆刷也會被一起縮放，變成一大片色塊。所以這裡改成先把路徑換算成螢幕像素，
-    再用紋理筆刷畫，顆粒才會保持原本大小。每條線這樣畫：
-      1. 寬而淡的一筆：蠟筆邊緣暈開的蠟（不開反鋸齒，看不出差別但快很多）
-      2. 五筆 1 像素寬、往不同方向錯開一點點的細線：疊起來就是一條粗線，
-         邊緣參差不齊，像蠟筆來回塗了好幾下。
-    為什麼用五條細線而不是一條粗線：Qt 畫 1 像素寬的線有專門的快速做法，
-    實測比畫一條 2.8 像素寬的線快約 10 倍，五條加起來還是快很多。
-    """
-
-    # 五條細線各自往哪裡錯開（像素）；疊起來約 2.5 像素粗
-    STROKE_OFFSETS = ((0.0, 0.0), (0.8, 0.6), (-0.7, 0.8), (0.6, -0.8), (-0.8, -0.5))
-
-    def __init__(self, color, width=2.8, dash=False, fill_color=None, seed=0):
-        super().__init__()
-        self.color, self.width, self.dash, self.fill_color = color, width, dash, fill_color
-        halo_w = width * 2.2
-
-        def make_pen(strength, w):
-            pen = QPen(QBrush(crayon_grain(color, strength, seed)), w)
-            pen.setCapStyle(Qt.RoundCap)
-            pen.setJoinStyle(Qt.BevelJoin)       # 斜角接頭比圓角接頭快約三成，這麼細看不出差別
-            if dash:
-                # 虛線長度以「線寬」為單位，換算成固定的 10 px 線、8 px 空白，每一筆才對得齊
-                pen.setDashPattern([10 / w, 8 / w])
-            return pen
-
-        # (畫筆, 錯開量, 是否反鋸齒)
-        self.passes = [(make_pen(0.25, halo_w), QPointF(0, 0), False)]
-        thin = make_pen(0.75, 1.0)
-        # cosmetic：線寬固定是螢幕上的 1 個實際像素。Windows 顯示比例 125% 時，
-        # 一般的 1 像素線在螢幕上其實是 1.25 像素，就用不到 Qt 的快速畫法（實測慢好幾倍）。
-        thin.setCosmetic(True)
-        self.passes += [(thin, QPointF(*off), True) for off in self.STROKE_OFFSETS]
-        self.fill_brush = QBrush(crayon_hatch(fill_color, 1.0, seed + 1)) if fill_color else None
-        self.fill_level = 0.0 if fill_color else None
-        self.crayon = True
-        self.set_crayon(True)
-
-    def set_crayon(self, on):
-        """切換蠟筆線條 / 一般線條。"""
-        self.crayon = on
-        if on:
-            # 這支 pen 不拿來畫，只是讓 pyqtgraph 算邊界時預留夠寬的邊（最寬那筆的寬度）
-            self.setPen(pg.mkPen(self.color, width=self.width * 2.2))
-            self.setFillLevel(None)
-        else:
-            # 一般線條：交給 pyqtgraph 自己畫（最快）
-            pen = pg.mkPen(self.color, width=2.0, style=Qt.DashLine if self.dash else Qt.SolidLine)
-            self.setPen(pen)
-            if self.fill_color is not None:
-                self.setBrush(pg.mkBrush(qcolor(self.fill_color, 90)))
-                self.setFillLevel(self.fill_level)
-        self.update()
-
-    def set_fill_level(self, level):
-        """曲線下方塗色塗到哪個 y 值；None 表示不塗。"""
-        self.fill_level = level
-        if not self.crayon and self.fill_color is not None:
-            self.setFillLevel(level)
-        self.update()
-
-    def paint(self, p, opt, widget):
-        if not self.crayon:
-            super().paint(p, opt, widget)
-            return
-        x, y = self.getData()
-        if x is None or len(x) < 2:
-            return
-        to_screen = p.transform()                 # 資料座標 → 螢幕像素
-        data_path = self.getPath()
-        path = to_screen.map(data_path)
-        p.save()
-        p.resetTransform()                        # 之後都直接用螢幕像素畫
-        p.setRenderHint(QPainter.Antialiasing, True)
-        if self.fill_brush is not None and self.fill_level is not None:
-            fill = QPainterPath(data_path)
-            fill.lineTo(x[-1], self.fill_level)
-            fill.lineTo(x[0], self.fill_level)
-            fill.closeSubpath()
-            p.fillPath(to_screen.map(fill), self.fill_brush)
-        for pen, offset, antialias in self.passes:
-            p.setRenderHint(QPainter.Antialiasing, antialias)
-            p.setPen(pen)
-            p.drawPath(path.translated(offset))
-        p.restore()
-
-
+# ===== 畫圖小工具 =====
 def minmax_decimate(x, y, size, first_index):
     """點比像素還多時減少點數：每 size 個點只留最低和最高兩點（照時間順序），波峰波谷不會被削掉。
 
@@ -408,472 +93,16 @@ def minmax_decimate(x, y, size, first_index):
             np.r_[y[:head], ys[rows, cols].ravel(), y[tail]])
 
 
-class HatchRegion(pg.LinearRegionItem):
-    """用蠟筆斜線塗色的區間色塊（頻譜圖上的濾波器通帶）。"""
-
-    def __init__(self, color, **kwargs):
-        super().__init__(**kwargs)
-        self.color = color
-        self.texture = crayon_hatch(color, 0.55, seed=5)
-        self.crayon = True
-
-    def set_crayon(self, on):
-        self.crayon = on
-        self.update()
-
-    def paint(self, p, *args):
-        if not self.crayon:                       # 一般模式：平塗淡綠色
-            p.setBrush(qcolor(self.color, 60))
-            p.setPen(Qt.NoPen)
-            p.drawRect(self.boundingRect())
-            return
-        brush = QBrush(self.texture)
-        # 筆刷套上「反向」的座標轉換，抵消資料座標的縮放，斜線才會維持固定粗細
-        inverse, _ = p.transform().inverted()
-        brush.setTransform(inverse)
-        p.setBrush(brush)
-        p.setPen(Qt.NoPen)
-        p.drawRect(self.boundingRect())
-
-
-# ===== 手繪風元件 =====
-class PaperBackground(QWidget):
-    """視窗底：奶油色畫紙 + 細小紙紋斑點，頂端一抹淡淡的天空藍蠟筆。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._cache = None
-
-    def paintEvent(self, event):
-        dpr = self.devicePixelRatioF()
-        size = (max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
-        # 背景只在視窗大小改變時重畫一次，平常直接貼快取的圖，圖表更新才不會變慢。
-        if self._cache is None or (self._cache.width(), self._cache.height()) != size:
-            self._cache = QPixmap(*size)
-            self._cache.setDevicePixelRatio(dpr)
-            p = QPainter(self._cache)
-            p.setRenderHint(QPainter.Antialiasing)
-            p.fillRect(self.rect(), QColor(PAPER))
-            rng = random.Random(7)
-            w, h = self.width(), self.height()
-            for alpha in (14, 22, 30):           # 三種深淺的紙紋斑點
-                p.setPen(QPen(QColor(110, 90, 60, alpha), 1.2))
-                p.drawPoints([QPointF(rng.uniform(0, w), rng.uniform(0, h)) for _ in range(w * h // 1200)])
-            pen = QPen()
-            pen.setCapStyle(Qt.RoundCap)
-            for _ in range(w // 3):              # 頂端天空：越往下越淡
-                y0 = rng.uniform(0, 90)
-                pen.setColor(qcolor(SKY, int(70 * (1 - y0 / 90))))
-                pen.setWidthF(rng.uniform(1.5, 3.0))
-                p.setPen(pen)
-                x0 = rng.uniform(-20, w)
-                p.drawLine(QPointF(x0, y0 + 14), QPointF(x0 + 12, y0 - 6))
-            p.end()
-        QPainter(self).drawPixmap(0, 0, self._cache)
-
-
-class TitleBanner(QWidget):
-    """標題：手寫大字 + 兩條抖動底線，左邊插一面紫色小旗。"""
-
-    def __init__(self, title, subtitle, parent=None):
-        super().__init__(parent)
-        self.title, self.subtitle = title, subtitle
-        self.setFixedHeight(72)
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        # 小旗子：旗桿 + 蠟筆塗色的三角旗
-        draw_pencil(p, lambda s: sketch_line_path(QPointF(26, 60), QPointF(26, 14), s), 3, width=2.2)
-        flag = QPainterPath()
-        flag.moveTo(27, 15)
-        flag.lineTo(50, 22)
-        flag.lineTo(27, 30)
-        flag.closeSubpath()
-        crayon_fill(p, flag.boundingRect(), PURPLE, 4, wash=0.6, spacing=3, clip=flag)
-        p.setPen(QPen(QColor(INK), 1.6))
-        p.drawPath(flag)
-        # 標題文字與底線
-        font = hand_font(24, bold=True)
-        p.setFont(font)
-        p.setPen(QColor(INK))
-        x, baseline = 62, 44
-        p.drawText(QPointF(x, baseline), self.title)
-        width = QFontMetricsF(font).horizontalAdvance(self.title)
-        for k, dy in enumerate((9, 13)):
-            y = baseline + dy
-            draw_pencil(p, lambda s, y=y: sketch_line_path(QPointF(x - 4, y), QPointF(x + width + 8, y), s),
-                        20 + k, width=2.0)
-        p.setFont(hand_font(13))
-        p.setPen(QColor(MUTED))
-        p.drawText(QPointF(x + width + 26, baseline), self.subtitle)
-
-
-class SketchPanel(QWidget):
-    """面板：鉛筆框 + 蠟筆塗色的標題列；內容放進 self.body 這個 layout。"""
-
-    HEADER_H = 34
-
-    def __init__(self, title, accent, parent=None):
-        super().__init__(parent)
-        self.title, self.accent = title, accent
-        self._seed = random.randrange(10**6)
-        self._cache = None
-        self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(18, self.HEADER_H + 18, 18, 16)
-        self.body.setSpacing(8)
-
-    def set_title(self, title):
-        if title != self.title:
-            self.title = title
-            self._cache = None
-            self.update()
-
-    def paintEvent(self, event):
-        dpr = self.devicePixelRatioF()
-        size = (max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
-        if self._cache is None or (self._cache.width(), self._cache.height()) != size:
-            self._cache = self._render(size, dpr)
-        QPainter(self).drawPixmap(0, 0, self._cache)
-
-    def _render(self, size, dpr):
-        pm = QPixmap(*size)
-        pm.setDevicePixelRatio(dpr)
-        pm.fill(Qt.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(7, 7, -9, -9)     # 留邊給超出角落的筆觸和陰影
-        shadow = QPainterPath()
-        shadow.addRoundedRect(r.translated(4, 4), 8, 8)
-        p.fillPath(shadow, QColor(47, 42, 37, 22))
-        body = QPainterPath()
-        body.addRoundedRect(r, 8, 8)
-        p.fillPath(body, QColor(PANEL))
-        header = QRectF(r.left() + 2, r.top() + 2, r.width() - 4, self.HEADER_H)
-        crayon_fill(p, header, self.accent, self._seed, wash=0.35)
-        p.setFont(hand_font(14, bold=True))
-        p.setPen(QColor(INK))
-        p.drawText(header.adjusted(14, 0, -8, 0), Qt.AlignVCenter | Qt.AlignLeft, self.title)
-        draw_pencil(p, lambda s: sketch_line_path(header.bottomLeft(), header.bottomRight(), s),
-                    self._seed + 7, width=1.6)
-        draw_pencil(p, lambda s: sketch_rect_path(r, s), self._seed, width=2.2)
-        p.end()
-        return pm
-
-
-class SketchButton(QPushButton):
-    """蠟筆塗色 + 鉛筆框的按鈕。"""
-
-    def __init__(self, text, color, parent=None):
-        super().__init__(text, parent)
-        self.color = color
-        self._seed = random.randrange(10**6)
-        self._hover = False
-        self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumHeight(40)
-        self.setFont(hand_font(12, bold=True))
-
-    def set_color(self, color):
-        self.color = color
-        self.update()
-
-    def enterEvent(self, event):
-        self._hover = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hover = False
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(5, 5, -5, -5)
-        if self.isDown():
-            r.translate(1, 1)                  # 按下時往右下沉一點
-        if not self.isEnabled():
-            color = GRAY
-        else:
-            color = QColor(self.color).lighter(110).name() if self._hover else self.color
-        crayon_fill(p, r, color, self._seed, wash=0.55)
-        draw_pencil(p, lambda s: sketch_rect_path(r, s, wobble=0.9, overshoot=2.5), self._seed, width=2.0)
-        p.setFont(self.font())
-        p.setPen(QColor(INK if self.isEnabled() else MUTED))
-        p.drawText(r, Qt.AlignCenter, self.text())
-
-
-class StatusChip(QWidget):
-    """顯示手指狀態的小標籤：顏色代表狀態。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.text, self.color = "", GRAY
-        self.setFixedHeight(36)
-
-    def set_status(self, text, color):
-        if (text, color) != (self.text, self.color):
-            self.text, self.color = text, color
-            self.update()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(4, 4, -4, -4)
-        crayon_fill(p, r, self.color, 11, wash=0.45, spacing=5)
-        draw_pencil(p, lambda s: sketch_rect_path(r, s, wobble=0.8, overshoot=2), 12, width=1.8)
-        p.setFont(hand_font(12, bold=True))
-        p.setPen(QColor(INK))
-        p.drawText(r, Qt.AlignCenter, self.text)
-
-
-class PulseIcon(QWidget):
-    """左上角的圖示，有兩種模式：
-
-    - "heart"：手指放著時，蠟筆愛心跟著每次心跳「撲通」放大，兩側冒出小線條
-    - "finger"：沒放手指時，一根手指上下點向感測器，提醒把手指放上去
-      （未連線時手指是灰色、不動）
-    """
-
-    SIZE = 24                  # 愛心大小
-    TAP_PERIOD = 2.6           # 手指伸過去、碰一下、退回來的一個來回要幾秒（越大越慢）
-    ANIM_MS = 40               # 手指動畫的更新間隔（毫秒）
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(112, 92)
-        self.scale = 1.0
-        self.mode = "finger"
-        self.active = False
-        self.phase = 0.0
-        # 手指動畫用自己的計時器：未連線時主畫面的計時器是停的，動畫也要能跑
-        self.anim = QTimer(self)
-        self.anim.setInterval(self.ANIM_MS)
-        self.anim.timeout.connect(self._step)
-
-    def set_mode(self, mode, active=True):
-        if (mode, active) == (self.mode, self.active):
-            return
-        self.mode, self.active = mode, active
-        if mode == "finger" and active:
-            self.anim.start()
-        else:
-            self.anim.stop()
-        self.update()
-
-    def _step(self):
-        self.phase = (self.phase + 2 * math.pi * self.ANIM_MS / 1000 / self.TAP_PERIOD) % (2 * math.pi)
-        self.update()
-
-    def beat(self):
-        self.scale = 1.28
-        self.update()
-
-    def decay(self):
-        """每次畫面更新呼叫一次，讓放大的愛心慢慢縮回原尺寸。"""
-        if self.scale > 1.0:
-            self.scale = 1.0 + (self.scale - 1.0) * 0.82
-            if self.scale < 1.01:
-                self.scale = 1.0
-            self.update()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        if self.mode == "finger":
-            p.translate(self.width() / 2, self.height() / 2)
-            self._paint_finger(p)
-        else:
-            p.translate(self.width() / 2, self.height() / 2 + 4)
-            self._paint_heart(p)
-
-    def _paint_finger(self, p):
-        """照使用者的草圖：手指從右下斜伸過來，指尖去碰左上角的紅圈（感測器）。"""
-        # s：手指靠近的程度，0 = 最遠、1 = 碰到紅圈；用 cos 讓來回動作有緩衝
-        s = 0.5 - 0.5 * math.cos(self.phase) if self.active else 0.3
-        brown = FINGER_BROWN if self.active else "#B9AFA4"
-        red = SENSOR_RED if self.active else "#BDB4A9"
-        touching = self.active and s > 0.85
-        # 手指沿著自己的方向往右下退開、往左上伸過去（單位：像素）
-        dx, dy = 8 - 15 * s, 9 - 8 * s
-        cx, cy = SKETCH_CENTER
-
-        def to_px(points, ox=0.0, oy=0.0):
-            """草圖座標 → 畫面像素（以圖示中心為原點），再加上位移。"""
-            return [((x - cx) * SKETCH_SCALE + ox, (y - cy) * SKETCH_SCALE + oy) for x, y in points]
-
-        def pencil(path, color, width=2.2):
-            """草圖風的線：主線 + 稍微錯開的淡淡第二筆。"""
-            for w, alpha, off in ((width, 235, QPointF(0, 0)), (width * 0.5, 120, QPointF(0.8, 0.6))):
-                pen = QPen(qcolor(color, alpha), w)
-                pen.setCapStyle(Qt.RoundCap)
-                pen.setJoinStyle(Qt.RoundJoin)
-                p.setPen(pen)
-                p.setBrush(Qt.NoBrush)
-                p.drawPath(path.translated(off))
-
-        # ----- 紅圈（感測器）：手畫的圓，起點和終點稍微重疊 -----
-        (scx, scy), = to_px([SENSOR_CENTER])
-        radius = SENSOR_RADIUS * SKETCH_SCALE
-        rng = random.Random(41)
-        circle_pts = []
-        for i in range(12):
-            a = math.radians(-100 + i * 380 / 11)          # 繞 380 度：頭尾重疊一小段
-            r = radius * rng.uniform(0.93, 1.07)
-            circle_pts.append((scx + r * math.cos(a), scy + r * math.sin(a)))
-        circle = smooth_path(circle_pts)
-        if touching:                                        # 碰到時紅圈亮起來
-            glow = QPainterPath()
-            glow.addEllipse(QPointF(scx, scy), radius, radius)
-            p.setPen(Qt.NoPen)
-            p.setBrush(qcolor(red, 40))
-            p.drawEllipse(QPointF(scx, scy), radius + 5, radius + 5)
-            crayon_fill(p, glow.boundingRect(), red, 42, wash=0.35, spacing=3, clip=glow)
-        pencil(circle, red, 2.0)
-
-        # ----- 手指 -----
-        outline = smooth_path(to_px(FINGER_OUTLINE, dx, dy))
-        body = QPainterPath(outline)
-        body.closeSubpath()                                 # 塗色用：底部直接封起來（在圖示外面看不到）
-        crayon_fill(p, body.boundingRect(), SKIN if self.active else GRAY, 43, wash=0.22, spacing=4,
-                    clip=body, stroke_alpha=(25, 75))       # 很淡的膚色，保留草圖的感覺
-        pencil(outline, brown)
-        nail = smooth_path(to_px(FINGER_NAIL, dx, dy), closed=True)
-        p.fillPath(nail, qcolor("#FFF9F5", 230))
-        pencil(nail, brown, 1.6)
-        for a, b in FINGER_CREASES:                         # 指節上斜斜的皺褶
-            (x0, y0), (x1, y1) = to_px([a, b], dx, dy)
-            crease = QPainterPath(QPointF(x0, y0))
-            crease.lineTo(x1, y1)
-            pencil(crease, brown, 1.4)
-
-        # ----- 碰到時，紅圈外側冒出「點」的小線條 -----
-        if touching:
-            pen = QPen(qcolor(red, 220), 2.2)
-            pen.setCapStyle(Qt.RoundCap)
-            p.setPen(pen)
-            for deg in (150, 195, 240):
-                a = math.radians(deg)
-                p.drawLine(QPointF(scx + (radius + 4) * math.cos(a), scy + (radius + 4) * math.sin(a)),
-                           QPointF(scx + (radius + 10) * math.cos(a), scy + (radius + 10) * math.sin(a)))
-
-    def _paint_heart(self, p):
-        if self.scale > 1.08:
-            # 跳動時兩側的小線條（像漫畫裡的「啵」）
-            pen = QPen(QColor(MUSTARD_DARK), 2.4)
-            pen.setCapStyle(Qt.RoundCap)
-            p.setPen(pen)
-            r0, r1 = self.SIZE * 1.55, self.SIZE * 1.55 + 16 * (self.scale - 1.0) / 0.28
-            for deg in (150, 180, 210, -30, 0, 30):
-                a = math.radians(deg)
-                p.drawLine(QPointF(r0 * math.cos(a), r0 * math.sin(a)),
-                           QPointF(r1 * math.cos(a), r1 * math.sin(a)))
-        p.scale(self.scale, self.scale)
-        heart = heart_path(self.SIZE)
-        crayon_fill(p, heart.boundingRect(), CORAL, 21, wash=0.55, spacing=3.5, clip=heart)
-        pen = QPen(QColor(INK), 2.2)
-        pen.setJoinStyle(Qt.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(heart)
-        p.setPen(QPen(qcolor(INK, 110), 1.2))   # 第二筆稍微錯開，像描了兩次
-        p.drawPath(heart.translated(1.2, 0.8))
-
-
-STYLE_SHEET = f"""
-QWidget {{ color: {INK}; }}
-QLabel#muted {{ color: {MUTED}; }}
-QComboBox {{
-    background: {PANEL}; border: 2px solid {INK}; border-radius: 9px; padding: 4px 10px;
-}}
-QComboBox:disabled {{ color: {MUTED}; border-color: {GRAY}; }}
-QComboBox::drop-down {{ border: none; width: 24px; }}
-QComboBox QAbstractItemView {{
-    background: {PANEL}; border: 2px solid {INK};
-    selection-background-color: {SKY}; selection-color: {INK};
-}}
-QCheckBox {{ spacing: 8px; }}
-QCheckBox:disabled {{ color: {MUTED}; }}
-QCheckBox::indicator {{
-    width: 16px; height: 16px; border: 2px solid {INK}; border-radius: 5px; background: {PANEL};
-}}
-QCheckBox::indicator:checked {{ background: {GRASS}; }}
-QSlider::groove:horizontal {{
-    height: 8px; background: {TAN}; border: 2px solid {INK}; border-radius: 5px;
-}}
-QSlider::sub-page:horizontal {{
-    background: {GRASS}; border: 2px solid {INK}; border-radius: 5px;
-}}
-QSlider::handle:horizontal {{
-    width: 18px; height: 18px; margin: -7px 0; background: {MUSTARD};
-    border: 2px solid {INK}; border-radius: 10px;
-}}
-QToolTip {{ background: {PANEL}; color: {INK}; border: 2px solid {INK}; }}
-"""
-
-
-# ===== 資料來源執行緒 =====
-class SourceThread(QThread):
-    """在背景跑 serial_source / demo_source，把每筆 (t, adc) 放進 self.samples。"""
-
-    failed = Signal(str)        # 出錯（例如序列埠被占用）時把錯誤訊息送回主執行緒
-
-    def __init__(self, make_source):
-        super().__init__()
-        self.make_source = make_source
-        self.samples = queue.SimpleQueue()
-        self._stop_requested = False
-
-    def stop(self):
-        self._stop_requested = True
-
-    def run(self):
-        try:
-            source = self.make_source()
-            try:
-                # 兩種來源暫時沒資料時都會 yield None，所以就算沒資料也能定期檢查要不要停。
-                for sample in source:
-                    if self._stop_requested:
-                        break
-                    if sample is not None:
-                        self.samples.put(sample)
-            finally:
-                # generator 只能在同一個執行緒關閉；這會觸發 serial_source 裡關序列埠的 finally。
-                source.close()
-        except Exception as exc:          # noqa: BLE001 - 任何錯誤都回報到視窗上
-            self.failed.emit(str(exc))
-
-
-# ===== 頻譜 =====
-def amplitude_spectrum(x, fs=FS, nfft=NFFT):
-    """去掉平均值、加 Hann 窗後做 FFT，回傳 (頻率, 振幅)。"""
-    x = np.asarray(x, float)
-    x = x - x.mean()                       # 去直流，不然 0 Hz 的峰會蓋過一切
-    window = np.hanning(len(x))            # 加窗減少頻譜洩漏（視窗兩端被截斷造成的旁瓣）
-    n = max(nfft, len(x))                  # 補零到 nfft 點：頻譜曲線更平滑，峰值位置更準
-    spec = np.fft.rfft(x * window, n=n)
-    freqs = np.fft.rfftfreq(n, 1.0 / fs)
-    amp = 2.0 * np.abs(spec) / window.sum()  # 換算成和原訊號同單位的正弦振幅
-    return freqs, amp
-
-
-def dominant_freq(freqs, amp):
-    """在合理心率範圍（30 ~ MAX_BPM BPM）內找振幅最大的頻率，回傳它在陣列裡的索引。"""
-    band = np.flatnonzero((freqs >= 0.5) & (freqs <= MAX_BPM / 60.0))
-    return band[np.argmax(amp[band])]
-
-
 # ===== 主視窗 =====
 class PulseWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Pulse Lab 脈搏實驗室")
         self.resize(1320, 880)
-        self.band = BAND
-        self.order = FILTER_ORDER
+        self.analyzer = PulseAnalyzer()    # 所有計算都在這裡（pulse_core.py）
+        self.reader = None                 # 連線中才有：在背景讀資料的 SourceReader
+        self.got_data = False              # 這次連線收到資料了沒
         self.win_sec = DEFAULT_WIN_SEC     # 波形圖每畫面幾秒
-        self.source_thread = None
         self.timer = QTimer(self)
         self.timer.setInterval(UPDATE_MS)
         self.timer.timeout.connect(self.on_tick)
@@ -928,14 +157,14 @@ class PulseWindow(QMainWindow):
 
         # 原始訊號
         self.raw_panel = SketchPanel("RAW · 原始訊號", SKY)
-        self.pw_raw = self._make_plot(self.raw_panel, "t [s]", "ADC")
+        self.pw_raw = make_plot(self.raw_panel, "t [s]", "ADC")
         self.curve_raw = CrayonCurve(WATER, seed=1)
         self.pw_raw.addItem(self.curve_raw)
         grid.addWidget(self.raw_panel, 0, 0, 1, 2)
 
         # 濾波後訊號 + 波峰
         self.filt_panel = SketchPanel("", PURPLE)
-        self.pw_filt = self._make_plot(self.filt_panel, "t [s]", "filtered")
+        self.pw_filt = make_plot(self.filt_panel, "t [s]", "filtered")
         self.pw_filt.setXLink(self.pw_raw)
         self.curve_filt = CrayonCurve(PURPLE, seed=2)
         self.pw_filt.addItem(self.curve_filt)
@@ -959,8 +188,8 @@ class PulseWindow(QMainWindow):
         self.spec_info.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         row.addWidget(self.spec_info, 1)    # 占掉這一列剩下的寬度，靠右顯示
         self.spec_panel.body.addLayout(row)
-        self.pw_spec = self._make_plot(self.spec_panel, "f [Hz]", "amplitude")
-        self.band_region = HatchRegion(GRASS, values=self.band, movable=False,
+        self.pw_spec = make_plot(self.spec_panel, "f [Hz]", "amplitude")
+        self.band_region = HatchRegion(GRASS, values=self.analyzer.band, movable=False,
                                        pen=pg.mkPen(GRASS_DARK, width=1.6, style=Qt.DashLine))
         self.band_region.setZValue(-10)        # 通帶色塊放在曲線後面
         self.pw_spec.addItem(self.band_region)
@@ -971,7 +200,7 @@ class PulseWindow(QMainWindow):
         self.spec_text = pg.TextItem(color=INK, anchor=(-0.08, 0.9))
         self.spec_text.setFont(hand_font(12, bold=True))
         self.pw_spec.addItem(self.spec_text)
-        self.pw_spec.setXRange(0, SPEC_XMAX, padding=0)
+        self.pw_spec.setXRange(0, SPEC_FMAX, padding=0)
         self.pw_spec.enableAutoRange(axis="y", enable=True)
         self.spec_source.currentIndexChanged.connect(self._refresh_if_data)
         self.log_check.toggled.connect(self._on_log_toggled)
@@ -982,7 +211,7 @@ class PulseWindow(QMainWindow):
         legend = QLabel(f'<span style="color:{PURPLE}; font-weight:bold">━━</span> 找波峰　　'
                         f'<span style="color:{MUSTARD_DARK}; font-weight:bold">╍╍</span> 頻譜主頻')
         self.trend_panel.body.addWidget(legend)
-        self.pw_trend = self._make_plot(self.trend_panel, "t [s]", "BPM")
+        self.pw_trend = make_plot(self.trend_panel, "t [s]", "BPM")
         self.curve_tr_peak = CrayonCurve(PURPLE, width=3.0, seed=4)
         self.curve_tr_fft = CrayonCurve(MUSTARD_DARK, width=3.0, dash=True, seed=6)
         self.pw_trend.addItem(self.curve_tr_peak)
@@ -995,25 +224,6 @@ class PulseWindow(QMainWindow):
         grid.setColumnStretch(0, 1)         # 頻譜和趨勢固定各占一半寬
         grid.setColumnStretch(1, 1)
         self._update_filter_labels()
-
-    def _make_plot(self, panel, xlabel, ylabel):
-        """建立一張配合手繪風的圖：紙色底、墨色座標軸、手寫字型。"""
-        pw = pg.PlotWidget(background=PANEL)
-        pi = pw.getPlotItem()
-        label_style = {"color": INK, "font-size": "11pt", "font-family": FONT_CSS}
-        for side, text in (("bottom", xlabel), ("left", ylabel)):
-            axis = pi.getAxis(side)
-            axis.setPen(pg.mkPen(INK, width=1.6))
-            axis.setTextPen(INK)
-            axis.setStyle(tickFont=hand_font(10), tickTextOffset=6)
-            pi.setLabel(side, text, **label_style)
-        pi.showGrid(x=True, y=True, alpha=0.18)
-        pi.setMouseEnabled(x=False, y=False)     # 即時圖不需要拖曳縮放，避免誤觸
-        pi.setMenuEnabled(False)
-        pi.hideButtons()
-        pi.getViewBox().setAutoVisible(y=True)   # y 軸只依畫面內看得到的資料縮放
-        panel.body.addWidget(pw, 1)
-        return pw
 
     def _build_hr_panel(self):
         panel = SketchPanel("HEART RATE · 心率", CORAL)
@@ -1100,7 +310,7 @@ class PulseWindow(QMainWindow):
             self.demo_check.setChecked(True)
 
     def toggle_connection(self):
-        if self.source_thread is not None:
+        if self.reader is not None:
             self.disconnect_source()
             return
         if self.demo_check.isChecked():
@@ -1113,27 +323,18 @@ class PulseWindow(QMainWindow):
             make_source = lambda: serial_source(port)       # noqa: E731
             label = f"連線 {port} 中…（Arduino 重新開機約 2 秒）"
         self._reset_state()
-        thread = SourceThread(make_source)
-        thread.failed.connect(lambda msg, th=thread: self._on_source_failed(th, msg))
-        thread.start()
-        self.source_thread = thread
+        self.reader = SourceReader(make_source)
+        self.reader.start()
         self.timer.start()
         self._set_connected(True, label)
 
     def disconnect_source(self):
-        thread, self.source_thread = self.source_thread, None
-        if thread is not None:
-            thread.stop()
-            thread.wait(3000)
+        reader, self.reader = self.reader, None
+        if reader is not None:
+            reader.stop()                      # 等背景執行緒結束（最多 3 秒）
         self.timer.stop()
         self.heart.scale = 1.0
         self._set_connected(False)
-
-    def _on_source_failed(self, thread, message):
-        if thread is not self.source_thread:     # 已經斷線或換了新連線，舊的錯誤不用理
-            return
-        self.disconnect_source()
-        QMessageBox.warning(self, "連線失敗", f"無法讀取序列埠：\n{message}")
 
     def _set_connected(self, connected, label=""):
         self.connect_btn.setText("斷線" if connected else "連線")
@@ -1148,26 +349,23 @@ class PulseWindow(QMainWindow):
             self.status_chip.set_status("未連線", GRAY)
 
     def _update_port_enabled(self):
-        self.port_combo.setEnabled(self.source_thread is None and not self.demo_check.isChecked())
+        self.port_combo.setEnabled(self.reader is None and not self.demo_check.isChecked())
 
     def closeEvent(self, event):
         self.disconnect_source()
         super().closeEvent(event)
 
-    # ----- 濾波器參數 -----
+    # ----- 選項與濾波器參數 -----
     def _on_filter_changed(self):
         lo, hi = self.lo_slider.value() / 10, self.hi_slider.value() / 10
-        if hi - lo < 0.5:
-            # 上下限至少差 0.5 Hz：把「沒在動的那一個」推開。setValue 會再觸發一次這個函式。
+        if hi - lo < MIN_BAND_GAP:
+            # 上下限差太少：把「沒在動的那一個」推開。setValue 會再觸發一次這個函式。
             if self.sender() is self.lo_slider:
-                self.hi_slider.setValue(round((lo + 0.5) * 10))
+                self.hi_slider.setValue(round((lo + MIN_BAND_GAP) * 10))
             else:
-                self.lo_slider.setValue(round((hi - 0.5) * 10))
+                self.lo_slider.setValue(round((hi - MIN_BAND_GAP) * 10))
             return
-        self.band = (lo, hi)
-        self.order = self.order_slider.value()
-        self.bandpass = RealtimeBandpass(band=self.band, order=self.order)
-        self._refilter()
+        self.analyzer.set_filter((lo, hi), self.order_slider.value())
         self._update_filter_labels()
         self._refresh_if_data()
 
@@ -1177,49 +375,36 @@ class PulseWindow(QMainWindow):
         self.order_slider.setValue(FILTER_ORDER)
 
     def _update_filter_labels(self):
-        lo, hi = self.band
+        lo, hi = self.analyzer.band
+        order = self.analyzer.order
         self.lo_label.setText(f"低截止　{lo:.1f} Hz（{lo * 60:.0f} BPM）")
         self.hi_label.setText(f"高截止　{hi:.1f} Hz")
-        self.order_label.setText(f"階數　{self.order}（帶通實際 {2 * self.order} 階）")
+        self.order_label.setText(f"階數　{order}（帶通實際 {2 * order} 階）")
         self.filt_panel.set_title(f"FILTERED · 濾波後 {lo:.1f}–{hi:.1f} Hz")
-        self.band_region.setRegion(self.band)
+        self.band_region.setRegion(self.analyzer.band)
 
-    def _refilter(self):
-        """用新的濾波器把緩衝區裡的原始資料整段重濾一次，畫面才會立刻反映新參數。"""
-        if not self.raw:
-            return
-        r = np.fromiter(self.raw, float)
-        starts = np.flatnonzero(np.fromiter(self.resets, bool))
-        if len(starts) == 0 or starts[0] != 0:
-            starts = np.r_[0, starts]
-        ends = np.r_[starts[1:], len(r)]
-        out = np.empty_like(r)
-        sos = self.bandpass.sos
-        zi = None
-        # 在原本重設過濾波器的地方（手指剛放上）同樣重新開始，和即時處理的結果一致。
-        for s, e in zip(starts, ends):
-            seg = r[s:e]
-            out[s:e], zi = sosfilt(sos, seg, zi=sosfilt_zi(sos) * seg[0])
-        self.filt = deque(out, maxlen=BUF_LEN)
-        self.bandpass.zi = zi        # 接著即時濾下去時，從重算完的狀態繼續
+    def _on_crayon_toggled(self, on):
+        for item in (self.curve_raw, self.curve_filt, self.curve_spec, self.curve_tr_peak, self.curve_tr_fft,
+                     self.band_region):
+            item.set_crayon(on)
 
-    # ----- 資料處理 -----
+    def _on_win_changed(self):
+        self.win_sec = self.win_combo.currentData()
+        self._refresh_if_data()
+
+    def _on_log_toggled(self, checked):
+        self.pw_spec.setLogMode(x=False, y=checked)
+        # setLogMode 會把 x、y 都改回自動縮放；x 要固定在 0~SPEC_FMAX，
+        # 不然沒資料時 x 軸會縮成只剩通帶色塊的範圍
+        self.pw_spec.setXRange(0, SPEC_FMAX, padding=0)
+        self.pw_spec.enableAutoRange(axis="y", enable=True)
+        self.curve_spec.set_fill_level(None if checked else 0.0)   # 對數刻度下不塗色
+        self._refresh_if_data()
+
+    # ----- 資料進來、更新畫面 -----
     def _reset_state(self):
-        self.finger = FingerDetector()
-        self.bandpass = RealtimeBandpass(band=self.band, order=self.order)
-        self.ts = deque(maxlen=BUF_LEN)        # 時間（秒）
-        self.raw = deque(maxlen=BUF_LEN)       # 原始 ADC
-        self.filt = deque(maxlen=BUF_LEN)      # 濾波後
-        self.resets = deque(maxlen=BUF_LEN)    # 這一筆是否重設了濾波器（重濾時要用）
-        trend_len = int(TREND_SEC / TREND_STEP) + 10
-        self.trend_t = deque(maxlen=trend_len)
-        self.trend_peak = deque(maxlen=trend_len)
-        self.trend_fft = deque(maxlen=trend_len)
-        self.next_trend_t = 0.0
-        self.last_beat_t = -1.0
-        self.n_samples = 0                     # 從連線起總共收到幾筆（減少點數時對齊用）
-        self.last_spec_t = -np.inf             # 上次重算頻譜的時間
-        self.fft_bpm = None                    # 上次頻譜估計的心率
+        """清掉所有資料和圖（每次連線前）。"""
+        self.analyzer.reset()
         self.got_data = False
         for curve in (self.curve_raw, self.curve_filt, self.peak_dots, self.curve_spec, self.spec_star,
                       self.curve_tr_peak, self.curve_tr_fft):
@@ -1231,157 +416,87 @@ class PulseWindow(QMainWindow):
 
     def on_tick(self):
         self.heart.decay()
-        thread = self.source_thread
-        if thread is None:
+        reader = self.reader
+        if reader is None:
             return
-        got = False
-        while True:
-            try:
-                t, adc = thread.samples.get_nowait()
-            except queue.Empty:
-                break
-            reset = self.finger.update(t, adc)
-            if reset:
-                self.bandpass.reset()      # 手指剛放上：避免訊號從 1000 多掉下來造成濾波暫態
-            self.ts.append(t)
-            self.raw.append(adc)
-            self.filt.append(self.bandpass(adc))
-            self.resets.append(reset)
-            self.n_samples += 1
-            got = True
-        if got:
+        samples = reader.drain()
+        if samples:
             if not self.got_data and not self.demo_check.isChecked():
                 self.conn_label.setText(f"已連線 {self.port_combo.currentData()}，資料傳輸中")
             self.got_data = True
+            self.analyzer.add_samples(samples)
             self._refresh()
-
-    def _on_crayon_toggled(self, on):
-        for item in (self.curve_raw, self.curve_filt, self.curve_spec, self.curve_tr_peak, self.curve_tr_fft,
-                     self.band_region):
-            item.set_crayon(on)
-
-    def _on_win_changed(self):
-        self.win_sec = self.win_combo.currentData()
-        self._refresh_if_data()
+        if reader.error is not None:           # 背景讀資料出錯（例如序列埠被拔掉）
+            self.disconnect_source()
+            QMessageBox.warning(self, "連線失敗", f"無法讀取序列埠：\n{reader.error}")
 
     def _refresh_if_data(self):
         """參數或選項改變時呼叫：有資料就立刻重畫（頻譜也馬上重算）。"""
-        if len(self.ts) > 1:
+        if self.analyzer.has_data:
             self._refresh(force_spectrum=True)
 
-    def _on_log_toggled(self, checked):
-        self.pw_spec.setLogMode(x=False, y=checked)
-        # setLogMode 會把 x、y 都改回自動縮放；x 要固定在 0~SPEC_XMAX，
-        # 不然沒資料時 x 軸會縮成只剩通帶色塊的範圍
-        self.pw_spec.setXRange(0, SPEC_XMAX, padding=0)
-        self.pw_spec.enableAutoRange(axis="y", enable=True)
-        self.curve_spec.set_fill_level(None if checked else 0.0)   # 對數刻度下不塗色
-        self._refresh_if_data()
-
     def _refresh(self, force_spectrum=False):
-        if len(self.ts) < 2:
+        """請 analyzer 算出最新結果，再一項項顯示出來。"""
+        snap = self.analyzer.analyze(self.win_sec, spectrum_from_raw=self.spec_source.currentIndex() == 1,
+                                     force_spectrum=force_spectrum)
+        if snap is None:
             return
-        t = np.fromiter(self.ts, float)
-        r = np.fromiter(self.raw, float)
-        f = np.fromiter(self.filt, float)
-        now = t[-1]
-        finger_on = self.finger.on
-        # 手指放上後要等 SETTLE_SEC 秒，濾波器和訊號穩定了才拿來算
-        valid_start = self.finger.since + SETTLE_SEC if finger_on else np.inf
-        settled = now >= valid_start
-
-        # ----- 1. 找波峰算心率（和 pulse_hr.py 一樣）-----
-        idx = np.flatnonzero(t >= max(now - HR_SEC, valid_start))
-        peaks = idx[detect_peaks(t[idx], f[idx])] if len(idx) else idx
-        bpm = heart_rate(t[peaks])
-        if len(peaks) and t[peaks[-1]] > self.last_beat_t + 0.25:
-            self.last_beat_t = t[peaks[-1]]
+        if snap.new_beat:
             self.heart.beat()
+        if snap.spectrum_updated:
+            self._show_spectrum(snap.spectrum)
+        self._show_waveforms(snap)
+        if snap.trend_updated:
+            self._show_trend(snap)
+        self._show_status(snap)
 
-        # ----- 2. 頻譜：每 SPEC_UPDATE_SEC 秒重算一次 -----
-        if force_spectrum or not (0 <= now - self.last_spec_t < SPEC_UPDATE_SEC):
-            self.last_spec_t = now
-            self.fft_bpm = self._update_spectrum(t, r, f, now, valid_start)
-        fft_bpm = self.fft_bpm
-
-        # ----- 3. 波形：只顯示最近 win 秒 -----
+    def _show_waveforms(self, snap):
         win = self.win_sec
-        show = t >= now - win
         # 蠟筆線每一點都要畫好幾筆，點數比像素多時先減少點數（每段只留最高、最低點）。
         # 段長只看「每畫面幾秒」和圖寬，固定不變，捲動時才不會閃。
         seg = int(win * FS / max(1.0, self.pw_raw.width() / PX_PER_SEGMENT))
-        first = self.n_samples - len(t) + int(np.argmax(show))   # 畫面第一點的樣本編號
-        self.curve_raw.setData(*minmax_decimate(t[show], r[show], seg, first))
-        self.curve_filt.setData(*minmax_decimate(t[show], f[show], seg, first))
-        # 黃點：畫面比 HR_SEC 寬時，另外在整個畫面範圍（手指放穩之後）找波峰，
-        # 不然只有右邊最近 HR_SEC 秒才有點。心率仍然只用上面最近 HR_SEC 秒的結果。
-        if win > HR_SEC:
-            vidx = np.flatnonzero(t >= max(now - win, valid_start))
-            shown_peaks = vidx[detect_peaks(t[vidx], f[vidx])] if len(vidx) else vidx
-        else:
-            shown_peaks = peaks
-        pk = shown_peaks[t[shown_peaks] >= now - win]
-        self.peak_dots.setData(t[pk], f[pk])
-        x0 = t[show][0]
+        self.curve_raw.setData(*minmax_decimate(snap.t, snap.raw, seg, snap.first_index))
+        self.curve_filt.setData(*minmax_decimate(snap.t, snap.filt, seg, snap.first_index))
+        self.peak_dots.setData(snap.peak_t, snap.peak_y)
+        x0 = snap.t[0]
         # 剛開始資料還不滿一個畫面時，仍固定顯示 win 秒寬，避免畫面一直縮放
-        self.pw_raw.setXRange(x0, max(x0 + win, now), padding=0)
+        self.pw_raw.setXRange(x0, max(x0 + win, snap.now), padding=0)
 
-        # ----- 4. 心率趨勢 -----
-        if now >= self.next_trend_t:
-            self.next_trend_t = now + TREND_STEP
-            self.trend_t.append(now)
-            self.trend_peak.append(bpm if bpm is not None else np.nan)
-            self.trend_fft.append(fft_bpm if fft_bpm is not None else np.nan)
-            tt = np.fromiter(self.trend_t, float)
-            yp = np.fromiter(self.trend_peak, float)
-            yf = np.fromiter(self.trend_fft, float)
-            # NaN（沒手指、量測中）的地方斷開，不要畫成一條直線連過去
-            self.curve_tr_peak.setData(tt, yp, connect="finite")
-            self.curve_tr_fft.setData(tt, yf, connect="finite")
-            self.pw_trend.setXRange(max(0.0, now - TREND_SEC), max(now, 30.0), padding=0.02)
-            finite = np.r_[yp[np.isfinite(yp)], yf[np.isfinite(yf)]]
-            lo = min(40.0, finite.min() - 5) if len(finite) else 40.0
-            hi = max(140.0, finite.max() + 5) if len(finite) else 140.0
-            self.pw_trend.setYRange(lo, hi, padding=0)
-
-        # ----- 5. 左側心率與狀態 -----
-        self.heart.set_mode("heart" if finger_on else "finger")
-        self._set_text(self.bpm_label, f"{bpm:.0f}" if bpm is not None else "--")
-        self._set_text(self.fft_label, f"頻譜估計：{fft_bpm:.0f} BPM" if fft_bpm else "頻譜估計：-- BPM")
-        if not finger_on:
-            self.status_chip.set_status("沒有手指，請放上感測器", CORAL)
-        elif not settled:
-            self.status_chip.set_status("訊號穩定中…", MUSTARD)
-        elif bpm is None:
-            self.status_chip.set_status("量測中…", SKY)
-        else:
-            self.status_chip.set_status("量測中 ♥", GRASS)
-
-    def _update_spectrum(self, t, r, f, now, valid_start):
-        """更新頻譜圖，回傳由濾波後訊號主頻算出的 BPM（資料不夠時回傳 None）。"""
-        sidx = np.flatnonzero(t >= max(now - SPEC_SEC, valid_start))
-        if len(sidx) < MIN_SPEC_SEC * FS:
+    def _show_spectrum(self, spec):
+        if spec is None:                       # 手指剛放上、資料還不夠
             self.curve_spec.setData([], [])
             self.spec_star.setData([], [])
             self.spec_text.setText("")
             self._set_text(self.spec_info, "等手指放穩幾秒…")
-            return None
-        freqs, amp_f = amplitude_spectrum(f[sidx])
-        i0 = dominant_freq(freqs, amp_f)      # 心率一律用濾波後的頻譜來估計
-        f0 = freqs[i0]
-        amp = amp_f if self.spec_source.currentIndex() == 0 else amplitude_spectrum(r[sidx])[1]
-        keep = freqs <= SPEC_XMAX
+            return
         log = self.log_check.isChecked()
+        amp, peak = spec.amp, spec.peak_amp
         if log:
-            amp = np.maximum(amp, 1e-4)       # 取對數前避免 0
+            amp, peak = np.maximum(amp, 1e-4), max(peak, 1e-4)   # 取對數前避免 0
         # 星號（PlotDataItem）會自動套用對數刻度；蠟筆曲線和 TextItem 不會，要自己取 log10
-        self.curve_spec.setData(freqs[keep], np.log10(amp[keep]) if log else amp[keep])
-        self.spec_star.setData([f0], [amp[i0]])
-        self.spec_text.setPos(f0, np.log10(amp[i0]) if log else amp[i0])
-        self.spec_text.setText(f"{f0:.2f} Hz ≈ {f0 * 60:.0f} BPM")
-        # Δf：補零後的頻率解析度（相鄰兩點差幾 Hz）
-        self._set_text(self.spec_info, f"近 {len(sidx) / FS:.0f} 秒 · Δf {FS / max(NFFT, len(sidx)):.3f} Hz")
-        return f0 * 60
+        self.curve_spec.setData(spec.freqs, np.log10(amp) if log else amp)
+        self.spec_star.setData([spec.peak_freq], [peak])
+        self.spec_text.setPos(spec.peak_freq, np.log10(peak) if log else peak)
+        self.spec_text.setText(f"{spec.peak_freq:.2f} Hz ≈ {spec.bpm:.0f} BPM")
+        self._set_text(self.spec_info, f"近 {spec.duration:.0f} 秒 · Δf {spec.df:.3f} Hz")
+
+    def _show_trend(self, snap):
+        # NaN（沒手指、量測中）的地方斷開，不要畫成一條直線連過去
+        self.curve_tr_peak.setData(snap.trend_t, snap.trend_peak, connect="finite")
+        self.curve_tr_fft.setData(snap.trend_t, snap.trend_fft, connect="finite")
+        self.pw_trend.setXRange(max(0.0, snap.now - TREND_SEC), max(snap.now, 30.0), padding=0.02)
+        values = np.r_[snap.trend_peak, snap.trend_fft]
+        finite = values[np.isfinite(values)]
+        lo = min(40.0, finite.min() - 5) if len(finite) else 40.0
+        hi = max(140.0, finite.max() + 5) if len(finite) else 140.0
+        self.pw_trend.setYRange(lo, hi, padding=0)
+
+    def _show_status(self, snap):
+        self.heart.set_mode("heart" if snap.finger_on else "finger")
+        bpm, fft_bpm = snap.bpm, snap.fft_bpm
+        self._set_text(self.bpm_label, f"{bpm:.0f}" if bpm is not None else "--")
+        self._set_text(self.fft_label, f"頻譜估計：{fft_bpm:.0f} BPM" if fft_bpm else "頻譜估計：-- BPM")
+        self.status_chip.set_status(*STATUS_STYLE[snap.status])
 
     @staticmethod
     def _set_text(label, text):
@@ -1393,11 +508,7 @@ class PulseWindow(QMainWindow):
 def create_app(argv):
     """建立 QApplication 並套用手繪風（字型、樣式表）。"""
     app = QApplication.instance() or QApplication(argv)
-    pg.setConfigOptions(antialias=True)
-    init_fonts()
-    app.setStyle("Fusion")
-    app.setFont(hand_font(11))
-    app.setStyleSheet(STYLE_SHEET)
+    apply_style(app)
     return app
 
 
