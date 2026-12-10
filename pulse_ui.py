@@ -52,7 +52,7 @@ from pulse_core import DEFAULT_WIN_SEC, SPEC_FMAX, TREND_SEC, WIN_CHOICES, Pulse
 from pulse_hr import BAND, FILTER_ORDER, FS, demo_source, serial_source
 from sketch_widgets import (CORAL, GRASS, GRASS_DARK, GRAY, INK, MUSTARD, MUSTARD_DARK, PURPLE, SKY, TAN, WATER,
                             CrayonCurve, HatchRegion, PaperBackground, PulseIcon, SketchButton, SketchPanel,
-                            StatusChip, TitleBanner, apply_style, hand_font, make_plot)
+                            StatusChip, TitleBanner, app_icon, apply_style, hand_font, make_plot)
 
 # ===== 參數設定 =====
 UPDATE_MS = 40          # 畫面更新間隔（毫秒），25 張/秒；只影響順不順，不影響捲動速度
@@ -505,10 +505,22 @@ class PulseWindow(QMainWindow):
 
 
 # ===== 主程式 =====
+APP_ID = "lesson10.PulseLab"   # Windows 工作列用來辨認這個程式的名字
+
+
 def create_app(argv):
-    """建立 QApplication 並套用手繪風（字型、樣式表）。"""
+    """建立 QApplication，套用手繪風（字型、樣式表）和程式圖示（心跳中的愛心）。"""
+    if sys.platform == "win32":
+        # Windows 預設把這個程式當成「python.exe」，工作列會顯示 Python 的圖示；
+        # 給它自己的 ID，工作列才會改用下面設定的愛心圖示。
+        import ctypes
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+        except (AttributeError, OSError):
+            pass
     app = QApplication.instance() or QApplication(argv)
     apply_style(app)
+    app.setWindowIcon(app_icon())
     return app
 
 

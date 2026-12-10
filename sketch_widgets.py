@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QImage, QPainter, QPainterPath,
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap)
 from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
 
@@ -591,7 +591,7 @@ class PulseIcon(QWidget):
         self.update()
 
     def beat(self):
-        self.scale = 1.28
+        self.scale = BEAT_SCALE
         self.update()
 
     def decay(self):
@@ -683,26 +683,77 @@ class PulseIcon(QWidget):
                            QPointF(scx + (radius + 10) * math.cos(a), scy + (radius + 10) * math.sin(a)))
 
     def _paint_heart(self, p):
-        if self.scale > 1.08:
-            # 跳動時兩側的小線條（像漫畫裡的「啵」）
-            pen = QPen(QColor(MUSTARD_DARK), 2.4)
-            pen.setCapStyle(Qt.RoundCap)
-            p.setPen(pen)
-            r0, r1 = self.SIZE * 1.55, self.SIZE * 1.55 + 16 * (self.scale - 1.0) / 0.28
-            for deg in (150, 180, 210, -30, 0, 30):
-                a = math.radians(deg)
-                p.drawLine(QPointF(r0 * math.cos(a), r0 * math.sin(a)),
-                           QPointF(r1 * math.cos(a), r1 * math.sin(a)))
-        p.scale(self.scale, self.scale)
-        heart = heart_path(self.SIZE)
-        crayon_fill(p, heart.boundingRect(), CORAL, 21, wash=0.55, spacing=3.5, clip=heart)
-        pen = QPen(QColor(INK), 2.2)
-        pen.setJoinStyle(Qt.RoundJoin)
+        draw_heart(p, self.SIZE, self.scale)
+
+
+BEAT_SCALE = 1.28          # 心跳那一瞬間愛心放大的倍數
+
+
+def draw_heart(p, size, scale=1.0, burst=None, line_width=2.4, ink_width=2.2, paper=None):
+    """以 (0, 0) 為中心畫蠟筆愛心；scale > 1.08 時（正在跳）兩側冒出小線條。
+
+    畫面左上角的愛心和程式圖示（icon_pixmap）都用這個函式畫。後面幾個參數是給圖示調整用的：
+      burst：兩側小線條從多遠畫到多遠 (內半徑, 外半徑)；None 表示照 scale 決定
+      line_width、ink_width：小線條、愛心外框的粗細
+      paper：先用這個顏色把愛心塗滿（不透明），放在深色背景上才不會透出底色
+    """
+    if burst is None and scale > 1.08:
+        r0 = size * 1.55
+        burst = (r0, r0 + 16 * (scale - 1.0) / (BEAT_SCALE - 1.0))
+    if burst is not None:
+        # 跳動時兩側的小線條（像漫畫裡的「啵」）
+        pen = QPen(QColor(MUSTARD_DARK), line_width)
+        pen.setCapStyle(Qt.RoundCap)
         p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(heart)
-        p.setPen(QPen(qcolor(INK, 110), 1.2))   # 第二筆稍微錯開，像描了兩次
-        p.drawPath(heart.translated(1.2, 0.8))
+        r0, r1 = burst
+        for deg in (150, 180, 210, -30, 0, 30):
+            a = math.radians(deg)
+            p.drawLine(QPointF(r0 * math.cos(a), r0 * math.sin(a)),
+                       QPointF(r1 * math.cos(a), r1 * math.sin(a)))
+    p.save()
+    p.scale(scale, scale)
+    heart = heart_path(size)
+    if paper is not None:
+        p.fillPath(heart, QColor(paper))
+    crayon_fill(p, heart.boundingRect(), CORAL, 21, wash=0.55, spacing=3.5, clip=heart)
+    pen = QPen(QColor(INK), ink_width)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    p.drawPath(heart)
+    second = ink_width * 6 / 11              # 第二筆稍微錯開，像描了兩次
+    p.setPen(QPen(qcolor(INK, 110), second))
+    p.drawPath(heart.translated(second, second * 2 / 3))
+    p.restore()
+
+
+# ===== 程式圖示 =====
+ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)   # 標題列、工作列、Alt+Tab 等各種大小
+
+
+def icon_pixmap(px):
+    """畫一張 px × px 的程式圖示：正在跳的蠟筆愛心（透明背景）。"""
+    pm = QPixmap(px, px)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    k = px / 100.0                       # 圖示座標：100 × 100，中心是 (0, 0)
+    p.translate(px / 2, px / 2 + 2 * k)
+    p.scale(k, k)
+    # 圖示很小時線條也跟著變細，所以設最小寬度（換算成實際像素約 1.3 px），才看得清楚
+    line_w = max(4.0, 1.4 / k)
+    ink_w = max(3.2, 1.25 / k)
+    draw_heart(p, 31, burst=(39.0, 49.0 - line_w / 2), line_width=line_w, ink_width=ink_w, paper=PANEL)
+    p.end()
+    return pm
+
+
+def app_icon():
+    """程式圖示（各種尺寸都準備好，Windows 會挑最接近的來用）。"""
+    icon = QIcon()
+    for px in ICON_SIZES:
+        icon.addPixmap(icon_pixmap(px))
+    return icon
 
 
 STYLE_SHEET = f"""
